@@ -1,4 +1,4 @@
-// Output log helpers: incremental reads and formatting.
+// Output log helpers: incremental reads, plugin noise filtering, and formatting.
 
 export interface ConsoleEntry { m: string; t: string; ts: number; src?: string }
 export interface ConsoleCursor { n: number; key?: string }
@@ -16,7 +16,7 @@ export function diffConsole(hist: ConsoleEntry[], cur?: ConsoleCursor): { entrie
 }
 
 // Studio plugin scripts are named cloud_<assetId>… / user_<file>… / builtin_…; their stack frames follow the error as [i] lines.
-const PLUGIN_FRAME = /Script '(cloud_\d+|user_|builtin_|sabuiltin_)/;
+const PLUGIN_FRAME = /Script '(cloud_\d+|user_|builtin_|sabuiltin_|BuiltInPlugins)/;
 const PLUGIN_MSG = /^(le )?plugin\b|\bplugin\b.*\bpermission\b/i;
 
 /** Entries caused by installed Studio plugins (not the game): the error/warning plus its stack lines. */
@@ -48,13 +48,23 @@ export function stripPluginNoise(entries: ConsoleEntry[]): { clean: ConsoleEntry
 const TAG: Record<string, string> = { MessageError: "[E] ", MessageWarning: "[W] ", MessageInfo: "[i] ", MessageOutput: "" };
 const RANK: Record<string, number> = { MessageOutput: 0, MessageInfo: 0, MessageWarning: 1, MessageError: 2 };
 
+export function compileFilter(filter?: string): RegExp | undefined {
+  if (!filter) return undefined;
+  const m = filter.match(/^\/(.*)\/([a-z]*)$/);
+  if (m) {
+    try {
+      const flags = m[2].replace(/g/g, "");
+      return new RegExp(m[1], flags.includes("i") ? flags : flags + "i");
+    } catch {
+      // Fall back to escaped literal if the user passed malformed regex syntax.
+    }
+  }
+  return new RegExp(filter.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+}
+
 export function formatConsole(entries: ConsoleEntry[], o: { level?: string; filter?: string; tail?: number } = {}): string {
   const min = o.level === "error" ? 2 : o.level === "warn" ? 1 : 0;
-  let re: RegExp | undefined;
-  if (o.filter) {
-    const m = o.filter.match(/^\/(.*)\/([a-z]*)$/);
-    re = m ? new RegExp(m[1], m[2].includes("i") ? m[2] : m[2] + "i") : new RegExp(o.filter.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
-  }
+  const re = compileFilter(o.filter);
   let list = entries.filter((e) => (RANK[e.t] ?? 0) >= min && (!re || re.test(e.m)));
   const tail = o.tail ?? 200;
   const dropped = Math.max(0, list.length - tail);

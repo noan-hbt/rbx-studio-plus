@@ -1,4 +1,4 @@
-// CLI: `rbx-studio-plus sync|run|status|sourcemap|init|doctor|install`.
+// CLI: `rbx-studio-plus sync|run|check|status|sourcemap|init|doctor|install`.
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -7,19 +7,21 @@ import { fileURLToPath } from "node:url";
 import { Upstream, upstreamBridgePath } from "./upstream.js";
 import { Studio } from "./studio.js";
 import { SyncEngine } from "./sync/engine.js";
-import { formatLuau } from "./tools.js";
+import { buildTools, formatLuau } from "./tools.js";
 
 const HELP = `rbx-studio-plus — agent-friendly MCP server for Roblox Studio
 
   rbx-studio-plus                                      run the MCP server on stdio (what MCP clients launch)
-  rbx-studio-plus install [--claude] [--codex] [--cursor] [--project] [--print]
-                                                       register "roblox-plus" in Claude Code / Codex / Cursor / ./.mcp.json
+  rbx-studio-plus install [--claude] [--codex] [--antigravity] [--cursor] [--vscode] [--project] [--all] [--print]
+                                                       register "roblox-plus" in MCP clients
   rbx-studio-plus doctor                               check Studio bridge, open Studios, Luau tools & MCP registrations
   rbx-studio-plus init [--dir D] [--studio S]          pull scripts, generate sourcemap.json + .luaurc + AGENTS.md
   rbx-studio-plus sourcemap [--dir D] [--out F] [--luaurc]
                                                        generate Rojo-compatible sourcemap.json
   rbx-studio-plus status                               connected studios + sync state
-  rbx-studio-plus sync pull|push|status|watch [--dir D] [--studio S] [--force] [--dry-run] [--delete-missing] [--sourcemap]
+  rbx-studio-plus check [--dir D] [--studio S] [--syntax]
+                                                       compile-check all scripts + static require/boundary/GetService analysis
+  rbx-studio-plus sync pull|push|status|diff|watch [--dir D] [--studio S] [--force] [--dry-run] [--delete-missing] [--sourcemap]
   rbx-studio-plus run <file.luau> [--context edit|server|client]
 
 Env: RBX_STUDIO (default target), RBX_SYNC_DIR, RBX_TIMEOUT_MS, RBX_UPSTREAM_CMD (JSON array)`;
@@ -51,15 +53,22 @@ function hasBinary(cmd: string): boolean {
   } catch { return false; }
 }
 
+export function antigravityConfigPath(): string {
+  return path.join(os.homedir(), ".gemini", "config", "mcp_config.json");
+}
+
 export async function runCli(argv: string[]): Promise<number> {
   const { f, pos } = flags(argv);
   const cmd = pos[0];
   if (cmd === "install") {
-    const explicit = !!(f.claude || f.codex || f.cursor || f.project || f.print);
+    const explicit = !!(f.claude || f.codex || f.antigravity || f.cursor || f.vscode || f.project || f.all || f.print);
+    const hasGeminiDir = fs.existsSync(path.join(os.homedir(), ".gemini"));
     return install({
-      claude: !!f.claude || !explicit,
-      codex: !!f.codex || !explicit,
-      cursor: !!f.cursor,
+      claude: !!f.claude || !!f.all || !explicit,
+      codex: !!f.codex || !!f.all || !explicit,
+      antigravity: !!f.antigravity || !!f.all || (!explicit && hasGeminiDir),
+      cursor: !!f.cursor || !!f.all,
+      vscode: !!f.vscode,
       project: !!f.project,
       print: !!f.print,
     });
@@ -78,19 +87,25 @@ export async function runCli(argv: string[]): Promise<number> {
       if (list.length) console.log("\n" + (await sync.status({ dir, studio: s })));
     } else if (cmd === "run") {
       const code = fs.readFileSync(path.resolve(pos[1] ?? ""), "utf8");
-      const r = await studio.luau(code, { studio: s, context: f.context as string });
+      const r = await studio.luau(code, { studio: s, context: f.context as string, captureLogs: true });
       console.log(formatLuau(r));
       await up.close();
       return r.ok ? 0 : 1;
+    } else if (cmd === "check") {
+      const checkTool = buildTools(studio, sync).find((t) => t.name === "script_check")!;
+      const out = String(await checkTool.handler({ studio: s, mode: f.syntax ? "syntax" : "full", dir }));
+      console.log(out);
+      await up.close();
+      return /✘|⚠/.test(out) ? 1 : 0;
     } else if (cmd === "sourcemap") {
       const r = await sync.sourcemap({ dir, out: f.out as string | undefined, studio: s, luaurc: !!f.luaurc });
       console.log(`✔ Generated ${r.outFile} (${r.nodes} nodes, ${r.scriptsMapped} scripts mapped${r.luaurcCreated ? ", created .luaurc" : ""}).`);
     } else if (cmd === "init") {
       const syncDir = sync.resolveDir(dir);
-      const rep = await sync.pull({ dir: syncDir, studio: s, force: !!f.force, sourcemap: true });
+      const rep = await sync.pull({ dir: syncDir, studio: s, force: !!f.force, sourcemap: false });
       console.log(rep.lines.join("\n"));
       const sm = await sync.sourcemap({ dir: syncDir, studio: s, luaurc: true });
-      if (sm.luaurcCreated) console.log("✔ Created .luaurc");
+      console.log(`✔ Generated ${path.basename(sm.outFile)} (${sm.nodes} nodes, ${sm.scriptsMapped} scripts mapped${sm.luaurcCreated ? ", created .luaurc" : ""}).`);
       const agentsPath = path.resolve("AGENTS.md");
       if (!fs.existsSync(agentsPath)) {
         fs.writeFileSync(agentsPath, agentsTemplate(path.relative(process.cwd(), syncDir).split(path.sep).join("/")));
@@ -106,6 +121,7 @@ export async function runCli(argv: string[]): Promise<number> {
       if (sub === "pull") console.log((await sync.pull({ dir, studio: s, force: !!f.force, sourcemap: !!f.sourcemap })).lines.join("\n"));
       else if (sub === "push") console.log((await sync.push({ dir, studio: s, force: !!f.force, dry_run: !!f["dry-run"], delete_missing: !!f["delete-missing"], sourcemap: !!f.sourcemap })).lines.join("\n"));
       else if (sub === "status") console.log(await sync.status({ dir, studio: s }));
+      else if (sub === "diff") console.log(await sync.diff({ dir, studio: s }));
       else if (sub === "watch") {
         console.log(await sync.watch({ dir, studio: s, on: true, interval_s: f.interval ? Number(f.interval) : undefined, sourcemap: !!f.sourcemap }));
         console.log("Watching… Ctrl+C to stop.");
@@ -131,13 +147,22 @@ async function doctor(): Promise<number> {
   }
 
   for (const bin of ["luau-analyze", "selene", "stylua", "rojo", "claude", "codex"]) {
-    console.log(`${hasBinary(bin) ? "✔" : "·"} ${bin}${hasBinary(bin) ? "" : " (not on PATH)"}`);
+    const ok = hasBinary(bin);
+    console.log(`${ok ? "✔" : "·"} ${bin}${ok ? "" : " (not on PATH)"}`);
   }
 
   const codexFile = path.join(process.env.CODEX_HOME ?? path.join(os.homedir(), ".codex"), "config.toml");
+  const agyFile = antigravityConfigPath();
   const cursorFile = path.join(os.homedir(), ".cursor", "mcp.json");
+  const vscodeFile = path.resolve(".vscode", "mcp.json");
   const projFile = path.resolve(".mcp.json");
-  for (const [label, f] of [["Codex config", codexFile], ["Cursor config", cursorFile], ["Project .mcp.json", projFile]] as const) {
+  for (const [label, f] of [
+    ["Antigravity config", agyFile],
+    ["Codex config", codexFile],
+    ["Cursor config", cursorFile],
+    ["VS Code .vscode/mcp.json", vscodeFile],
+    ["Project .mcp.json", projFile],
+  ] as const) {
     if (fs.existsSync(f)) {
       const has = fs.readFileSync(f, "utf8").includes("roblox-plus");
       console.log(`${has ? "✔" : "·"} ${label}: ${f}${has ? " (roblox-plus configured)" : ""}`);
@@ -157,24 +182,25 @@ async function doctor(): Promise<number> {
   return 0;
 }
 
-function upsertMcpJson(file: string, name: string, command: string, args: string[]) {
+export function upsertMcpJson(file: string, name: string, command: string, args: string[], rootKey: "mcpServers" | "servers" = "mcpServers") {
   let doc: any = {};
   if (fs.existsSync(file)) {
     doc = JSON.parse(fs.readFileSync(file, "utf8"));
   }
-  doc.mcpServers ??= {};
-  doc.mcpServers[name] = { command, args };
+  doc[rootKey] ??= {};
+  doc[rootKey][name] = rootKey === "servers" ? { type: "stdio", command, args } : { command, args };
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, JSON.stringify(doc, null, 2) + "\n");
 }
 
-function install(opts: { claude: boolean; codex: boolean; cursor: boolean; project: boolean; print: boolean }): number {
+function install(opts: { claude: boolean; codex: boolean; antigravity: boolean; cursor: boolean; vscode: boolean; project: boolean; print: boolean }): number {
   const entry = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "index.js");
   const node = process.execPath;
   const NAME = "roblox-plus";
 
   if (opts.print) {
-    console.log("JSON (.mcp.json / Cursor / Claude Desktop):\n" + JSON.stringify({ mcpServers: { [NAME]: { command: node, args: [entry] } } }, null, 2));
+    console.log("JSON (Antigravity ~/.gemini/config/mcp_config.json / Cursor / Claude Desktop / .mcp.json):\n" + JSON.stringify({ mcpServers: { [NAME]: { command: node, args: [entry] } } }, null, 2));
+    console.log("\nVS Code (.vscode/mcp.json):\n" + JSON.stringify({ servers: { [NAME]: { type: "stdio", command: node, args: [entry] } } }, null, 2));
     console.log(`\nTOML (~/.codex/config.toml):\n[mcp_servers.${NAME}]\ncommand = ${tomlString(node)}\nargs = [${tomlString(entry)}]\nstartup_timeout_sec = 30\ntool_timeout_sec = 600`);
   }
 
@@ -198,12 +224,26 @@ function install(opts: { claude: boolean; codex: boolean; cursor: boolean; proje
       console.log(`✔ Codex: '${NAME}' written to ${file}.`);
     } catch (e: any) { console.error(`✘ Codex: ${e.message}`); }
   }
+  if (opts.antigravity) {
+    const file = antigravityConfigPath();
+    try {
+      upsertMcpJson(file, NAME, node, [entry]);
+      console.log(`✔ Antigravity: '${NAME}' written to ${file}.`);
+    } catch (e: any) { console.error(`✘ Antigravity: ${e.message}`); }
+  }
   if (opts.cursor) {
     const file = path.join(os.homedir(), ".cursor", "mcp.json");
     try {
       upsertMcpJson(file, NAME, node, [entry]);
       console.log(`✔ Cursor: '${NAME}' written to ${file}.`);
     } catch (e: any) { console.error(`✘ Cursor: ${e.message}`); }
+  }
+  if (opts.vscode) {
+    const file = path.resolve(".vscode", "mcp.json");
+    try {
+      upsertMcpJson(file, NAME, node, [entry], "servers");
+      console.log(`✔ VS Code: '${NAME}' written to ${file}.`);
+    } catch (e: any) { console.error(`✘ VS Code: ${e.message}`); }
   }
   if (opts.project) {
     const file = path.resolve(".mcp.json");
@@ -223,13 +263,13 @@ This project is connected to Roblox Studio via **rbx-studio-plus** MCP tools.
 ## Workflow
 1. Inspect state with \`studio_status\` and \`game_overview\` first.
 2. Scripts are synced under \`${syncRelDir}/\` (\`*.server.luau\`, \`*.client.luau\`, \`*.luau\`).
-   - Edit local files with your normal file tools, then run \`sync_push\` (or enable \`sync_watch\`).
+   - Edit local files with your normal file tools, review with \`sync_diff\`, then run \`sync_push\` (or enable \`sync_watch\`).
    - Use \`sync_pull\` if edits were made inside Studio.
    - Use \`sync_sourcemap\` when instances/scripts are added or moved so \`sourcemap.json\` stays accurate.
-3. For instances, UI, lighting, or properties, use \`tree\`, \`inspect\`, \`instance\` (supports nested \`children\`), \`set_props\` (supports batch \`paths\`/\`tag\` & \`CollectionService\` tags), or \`luau_run\`.
+3. For instances, UI, lighting, or properties, use \`tree\`, \`inspect\` (supports recursive \`depth\`), \`instance\` (supports nested \`children\`), \`set_props\` (supports batch \`paths\`/\`tag\`/\`root\`+\`class\`, Model \`Pivot\`/\`Scale\`, \`CollectionService\` tags), or \`luau_run\` (supports JSON \`args\` & atomic \`record\`).
 4. Always verify changes before finishing:
-   - \`script_check\` (syntax + static \`require()\` cycle/path checks)
-   - \`playtest\` (runs Server + Client, supports \`wait_for_player: true\`, \`server_code\`, \`client_code\`, and reports errors/warnings cleanly).
+   - \`script_check\` (syntax + static \`require()\` graph, cycles, and client/server boundary checks)
+   - \`playtest\` (runs Server + Client, supports \`wait_for_player: true\`, \`server_code\`, \`client_code\`, \`until_code\`, and reports errors/warnings cleanly).
 `;
 }
 

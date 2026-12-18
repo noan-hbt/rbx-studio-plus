@@ -1,4 +1,5 @@
 // Rojo-compatible sourcemap.json and .luaurc generation for Luau LSP & luau-analyze.
+// Always preserves full ancestor chains to every script (at any depth) while keeping Workspace geometry compact.
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
@@ -21,25 +22,55 @@ export interface TreeInstanceNode {
 
 const TREE_LUA = `
 local maxDepth = DATA.maxDepth or 6
-local function rec(inst, depth)
+local includeGeometry = DATA.includeGeometry == true
+local scriptRoots = {
+ ServerScriptService = true, ServerStorage = true, ReplicatedStorage = true, ReplicatedFirst = true,
+ StarterGui = true, StarterPack = true, StarterPlayer = true, Teams = true, SoundService = true,
+ Lighting = true, Chat = true, TextChatService = true,
+}
+-- Mark every ancestor of every script so deeply nested scripts (e.g. depth 10 UI/Workspace) are NEVER truncated.
+local hasScript = {}
+for i, s in __scripts() do
+ local x = s
+ while x and x ~= game do
+  hasScript[x] = true
+  x = x.Parent
+ end
+ if i % 200 == 0 then task.wait() end
+end
+local seen = 0
+local function rec(inst, depth, inWorkspace)
  local out = {}
  local ok, ch = pcall(inst.GetChildren, inst)
  if not ok then return out end
- for i, c in ch do
+ local nonScriptGeo = 0
+ for _, c in ch do
+  seen += 1
+  if seen % 1500 == 0 then task.wait() end
   local okn, nm = pcall(function() return c.Name end)
   if okn and not (inst == game and __SKIP[nm]) then
-   local node = { name = nm, seg = __seg(c), className = c.ClassName }
-   if depth < maxDepth then
-    local kids = rec(c, depth + 1)
-    if #kids > 0 then node.children = kids end
+   local cls = c.ClassName
+   local isWs = inWorkspace or (inst == game and nm == "Workspace")
+   local keep = hasScript[c] or includeGeometry or not isWs or depth <= 2 or (not c:IsA("BasePart") and not c:IsA("JointInstance") and not c:IsA("Constraint") and not c:IsA("FaceInstance"))
+   if keep and isWs and not hasScript[c] and not includeGeometry then
+    nonScriptGeo += 1
+    if nonScriptGeo > 120 then keep = false end
    end
-   table.insert(out, node)
+   if keep then
+    local node = { name = nm, seg = __seg(c), className = cls }
+    local nextInWs = isWs
+    local descend = hasScript[c] or depth < maxDepth or (not isWs and scriptRoots[nm])
+    if descend and depth < 32 then
+     local kids = rec(c, depth + 1, nextInWs)
+     if #kids > 0 then node.children = kids end
+    end
+    table.insert(out, node)
+   end
   end
-  if i % 500 == 0 then task.wait() end
  end
  return out
 end
-return __HS:JSONEncode(rec(game, 1))
+return __HS:JSONEncode(rec(game, 1, false))
 `;
 
 /** Build a Rojo-compatible sourcemap tree from Studio tree + mapped script paths. */
@@ -69,7 +100,7 @@ export function buildSourcemap(
 
 export async function generateSourcemap(
   studio: Studio,
-  opts: { dir: string; outFile?: string; studio?: string; maxDepth?: number; writeLuaurc?: boolean; scripts?: StudioScript[] },
+  opts: { dir: string; outFile?: string; studio?: string; maxDepth?: number; writeLuaurc?: boolean; scripts?: StudioScript[]; includeGeometry?: boolean },
 ): Promise<{ outFile: string; nodes: number; scriptsMapped: number; luaurcCreated: boolean }> {
   const s = await studio.resolve(opts.studio);
   const outFile = path.resolve(opts.outFile ?? "sourcemap.json");
@@ -78,7 +109,11 @@ export async function generateSourcemap(
   const filePrefix = relDir === "." ? "" : relDir;
 
   const [rawTree, rawScripts] = await Promise.all([
-    studio.rpc<string>(TREE_LUA, { maxDepth: opts.maxDepth ?? 6 }, { studio: opts.studio, context: "edit", timeoutMs: 120_000 }),
+    studio.rpc<string>(
+      TREE_LUA,
+      { maxDepth: opts.maxDepth ?? 6, includeGeometry: !!opts.includeGeometry },
+      { studio: opts.studio, context: "edit", timeoutMs: 120_000 },
+    ),
     opts.scripts
       ? Promise.resolve(opts.scripts)
       : studio.rpc<string>(

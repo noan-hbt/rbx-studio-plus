@@ -58,4 +58,4 @@ node dist/src/index.js install "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}"
 echo ""
 node dist/src/index.js doctor
 echo ""
-echo "✔ rbx-studio-plus installed! Restart Claude Code / Codex, then open Roblox Studio with 'Enable Studio as MCP server' turned on."
+echo "✔ rbx-studio-plus installed! Restart Antigravity / Claude Code / Codex, then open Roblox Studio with 'Enable Studio as MCP server' turned on."

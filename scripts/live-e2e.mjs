@@ -25,7 +25,7 @@ const T = "ServerStorage/__rbxplus_test";
 try {
   await call("studio_status", {}, /Mode: Edit/);
   await call("game_overview", {}, /PlaceId:/);
-  await call("luau_run", { code: "print('hello', 42)\nreturn workspace:GetChildren()[1], Vector3.new(1,2,3)" }, /hello 42/);
+  await call("luau_run", { code: "print('hello', ARGS.n)\nreturn workspace:GetChildren()[1], Vector3.new(1,2,3)", args: { n: 42 } }, /hello 42/);
   await call("luau_run", { code: "local a = nil\nreturn a.b" }, /line 2/).catch(() => {});
   await call("luau_run", { code: "local = 3" }, /Syntax error/);
   await call("tree", { depth: 1 }, /Workspace \[Workspace\]/);
@@ -52,6 +52,7 @@ try {
   await call("set_props", { path: `${T}/P`, props: { Transparency: 0.5, CFrame: [0, 10, 0, 0, 45, 0] }, attributes: { Hp: 100 } }, /"@Hp": "ok"/);
   await call("set_props", { tag: "__test_tag", props: { CastShadow: false }, tags: { remove: ["__test_tag"] } }, /"count": 1/);
   await call("inspect", { path: `${T}.P`, props: ["Size", "Transparency"] }, /Transparency/);
+  await call("inspect", { path: `${T}.TestHud`, depth: 2 }, /UICorner/);
   await call("script_write", { path: `${T}/Mod`, source: "local M = {}\nfunction M.f() return 1 end\nreturn M\n" }, /Created/);
   await call("script_read", { path: `${T}.Mod` }, /M\.f/);
   await call("script_edit", { path: `${T}.Mod`, edits: [{ old: "return 1", new: "return 2" }] });
@@ -71,6 +72,7 @@ try {
   fs.writeFileSync(modFile, fs.readFileSync(modFile, "utf8").replace("return 2", "return 3"));
   fs.writeFileSync(path.join(dir, "ServerStorage/__rbxplus_test/New.server.luau"), "print('new script')\n");
   await call("sync_push", { dir, dry_run: true }, /update[\s\S]*create/);
+  await call("sync_diff", { dir }, /\+.*return 3/);
   await call("sync_push", { dir }, /Pushed 2\/2/);
   await call("script_read", { path: `${T}.Mod` }, /return 3/);
   // Conflict: change both sides

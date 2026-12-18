@@ -6,6 +6,7 @@ import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
   ListResourcesRequestSchema,
+  ListResourceTemplatesRequestSchema,
   ReadResourceRequestSchema,
   ListPromptsRequestSchema,
   GetPromptRequestSchema,
@@ -16,14 +17,14 @@ import { SyncEngine } from "./sync/engine.js";
 import { buildTools, passthrough, HIDDEN, ToolDef } from "./tools.js";
 import { runCli } from "./cli.js";
 
-export const VERSION = "0.2.0";
+export const VERSION = "0.3.0";
 
-const INSTRUCTIONS = `Roblox Studio bridge (rbx-studio-plus). No studio_id needed: the open Studio is picked automatically.
+const INSTRUCTIONS = `Roblox Studio bridge (rbx-studio-plus v${VERSION}). No studio_id needed: the open Studio is picked automatically.
 Workflow:
 1. studio_status & game_overview — see connected Studio, mode, services, scripts, Remotes, and tags in 1 call.
-2. Scripts: sync_pull once (pass sourcemap=true for Luau LSP / luau-analyze), then read/edit/grep local files under ./roblox-src and sync_push (or sync_watch on=true). script_read / script_write / script_edit / script_grep also work directly.
-3. World & UI: tree / inspect / set_props (supports batch paths, tag selector, ColorSequence, NumberSequence, Font, Rect, CollectionService tags) / instance (supports nested children trees) / luau_run. selection = what the user selected.
-4. Verify: script_check (syntax + require() cycle/path/GetService checks), then playtest (captures BOTH Server and Client errors, supports wait_for_player, server_code, client_code).
+2. Scripts: sync_pull once (pass sourcemap=true for Luau LSP / luau-analyze), then read/edit/grep local files under ./roblox-src, preview with sync_diff, and sync_push (or sync_watch on=true). script_read / script_write / script_edit / script_grep also work directly (with instant syntax check feedback).
+3. World & UI: tree / inspect (supports recursive depth=1..4) / set_props (supports batch paths, tag, root+class, Model Pivot/Scale, CFrame lookAt, ColorSequence, NumberSequence, Font, Rect, CollectionService tags) / instance (supports nested children trees) / luau_run (supports JSON args & atomic undo record). selection = what the user selected.
+4. Verify: script_check (syntax + WaitForChild/alias/string require() graph, cycle & client/server boundary checks), then playtest (captures BOTH Server and Client errors, supports wait_for_player, server_code, client_code, until_code, fail_on_warn).
 5. console shows new Output lines per datamodel (plugin noise filtered). history undo reverts mistakes.
 Other Studio tools (save_place, generate_*, insert_asset, screen_capture, input simulation, …) are available with the same names.`;
 
@@ -37,6 +38,8 @@ async function main() {
   const own = buildTools(studio, sync);
   const ownNames = new Set(own.map((t) => t.name));
   let passCache: ToolDef[] | undefined;
+
+  up.onReset(() => { passCache = undefined; });
 
   async function allTools(): Promise<ToolDef[]> {
     if (!passCache) {
@@ -57,7 +60,12 @@ async function main() {
   );
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: (await allTools()).map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })),
+    tools: (await allTools()).map((t) => ({
+      name: t.name,
+      description: t.description,
+      inputSchema: t.inputSchema,
+      ...(t.annotations ? { annotations: t.annotations } : {}),
+    })),
   }));
 
   server.setRequestHandler(CallToolRequestSchema, async (req) => {
@@ -83,19 +91,31 @@ async function main() {
     ],
   }));
 
+  server.setRequestHandler(ListResourceTemplatesRequestSchema, async () => ({
+    resourceTemplates: [
+      { uriTemplate: "rbx://script/{path}", name: "Studio script source", mimeType: "text/plain", description: "Read a script's source by instance path (e.g. rbx://script/ServerScriptService.Main)" },
+      { uriTemplate: "rbx://instance/{path}", name: "Studio instance snapshot", mimeType: "application/json", description: "Inspect properties, attributes, tags & children of an instance" },
+    ],
+  }));
+
   server.setRequestHandler(ReadResourceRequestSchema, async (req) => {
     const uri = req.params.uri;
-    const map: Record<string, { tool: string; args: Record<string, unknown> }> = {
-      "rbx://studio/status": { tool: "studio_status", args: {} },
-      "rbx://game/overview": { tool: "game_overview", args: {} },
-      "rbx://game/console": { tool: "console", args: { since: "all", tail: 100 } },
+    const staticMap: Record<string, { tool: string; args: Record<string, unknown>; mime: string }> = {
+      "rbx://studio/status": { tool: "studio_status", args: {}, mime: "text/plain" },
+      "rbx://game/overview": { tool: "game_overview", args: {}, mime: "text/plain" },
+      "rbx://game/console": { tool: "console", args: { since: "all", tail: 100 }, mime: "text/plain" },
     };
-    const spec = map[uri];
+    let spec = staticMap[uri];
+    if (!spec && uri.startsWith("rbx://script/")) {
+      spec = { tool: "script_read", args: { path: decodeURIComponent(uri.slice("rbx://script/".length)) }, mime: "text/plain" };
+    } else if (!spec && uri.startsWith("rbx://instance/")) {
+      spec = { tool: "inspect", args: { path: decodeURIComponent(uri.slice("rbx://instance/".length)) }, mime: "application/json" };
+    }
     if (!spec) throw new Error(`Unknown resource '${uri}'`);
     const t = own.find((x) => x.name === spec.tool)!;
     let text: string;
     try { text = String(await t.handler(spec.args)); } catch (e: any) { text = e.message; }
-    return { contents: [{ uri, mimeType: "text/plain", text }] };
+    return { contents: [{ uri, mimeType: spec.mime, text }] };
   });
 
   server.setRequestHandler(ListPromptsRequestSchema, async () => ({

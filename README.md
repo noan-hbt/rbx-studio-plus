@@ -4,7 +4,7 @@
 
 **The Roblox Studio MCP server that coding agents actually enjoy using.**
 
-Edit your Roblox scripts as local files, run Luau with real output, playtest in one call. Works with Claude Code, Codex, Cursor, opencode, or any MCP client.
+Edit your Roblox scripts as local files, run Luau with real output, playtest in one call. Works with Antigravity, Claude Code, Codex, Cursor, VS Code, opencode, or any MCP client.
 
 [![Node](https://img.shields.io/badge/node-%E2%89%A520-339933?logo=node.js&logoColor=white)](https://nodejs.org)
 [![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178C6?logo=typescript&logoColor=white)](tsconfig.json)
@@ -30,7 +30,7 @@ Roblox Studio ships a built-in MCP server. It is powerful, but it was not design
 
 ```mermaid
 flowchart LR
-    A["🤖 Agent<br/>Claude Code · Codex · Cursor"] -- MCP stdio --> P["🧱 rbx-studio-plus"]
+    A["🤖 Agent<br/>Antigravity · Claude Code · Codex · Cursor"] -- MCP stdio --> P["🧱 rbx-studio-plus"]
     P -- MCP stdio --> S["🎮 Roblox Studio<br/>built-in MCP"]
     P <-- "two-way sync" --> F["📁 roblox-src/<br/>*.server.luau · *.client.luau · *.luau"]
     A -- "Read / Edit / grep / git" --> F
@@ -41,12 +41,12 @@ flowchart LR
 | | Built-in Studio MCP | **rbx-studio-plus** |
 |---|---|---|
 | 🎯 Targeting | `studio_id` + `datamodel_type` on every call | automatic (or `studio_select` once) |
-| 🧪 Running Luau | return value only, `print` lost, arrays mangled, 100 KB cap | `luau_run`: prints, warnings, typed results, clean errors with line numbers, unlimited size |
-| 🐛 Syntax errors | *"Failed to parse command code"* | `Syntax error: line 3: Expected identifier…` |
-| 📁 Scripts | tool calls only | **two-way file sync** (Rojo layout), 3-way conflict detection, live watch |
-| ▶️ Playtesting | start / stop | `playtest`: start → run code → collect errors → stop, **PASS / FAIL** in one call |
+| 🧪 Running Luau | return value only, `print` lost, arrays mangled, 100 KB cap | `luau_run`: prints (incl. required modules), warnings, JSON `args`, atomic undo `record`, typed results, clean errors with line numbers, unlimited size |
+| 🐛 Syntax errors | *"Failed to parse command code"* | `Syntax error: line 3: Expected identifier…` + instant compile check on every `script_write`/`script_edit`/`sync_push` |
+| 📁 Scripts | tool calls only | **two-way file sync** (Rojo layout), 3-way conflict detection, unified `sync_diff`, `.rbxsyncignore`, live watch |
+| ▶️ Playtesting | start / stop | `playtest`: start → optional `wait_for_player` → `server_code` & `client_code` → `until_code` polling → collect Server + Client errors → stop, **PASS / FAIL** in one call |
 | 📜 Output | whole log, no levels | `console`: only new lines, `[E]` / `[W]` levels, regex filter |
-| 🛠️ Editing | raw Luau | `set_props` with smart value conversion, `instance`, `selection`, `history` (undo/redo), `script_check` |
+| 🛠️ Editing | raw Luau | `set_props` (batch `paths`/`tag`/`root`+`class`, Model `Pivot`/`Scale`, `CFrame` `lookAt`, `Font`), recursive `inspect`, `instance`, `selection`, atomic `history`, `script_check` (cycles + client/server boundary checks) |
 
 Every other Studio tool (`generate_mesh`, `insert_asset`, `screen_capture`, input simulation, `subagent`…) is still available under the same name, without `studio_id`.
 
@@ -73,7 +73,7 @@ curl -fsSL https://raw.githubusercontent.com/noan-hbt/rbx-studio-plus/main/insta
 git clone https://github.com/noan-hbt/rbx-studio-plus.git
 cd rbx-studio-plus
 npm install && npm run build
-node dist/src/index.js install --claude --codex   # also supports --cursor, --project, --print
+node dist/src/index.js install --antigravity --claude --codex   # also supports --cursor, --vscode, --project, --all, --print
 ```
 
 Or paste into your client's MCP config:
@@ -101,19 +101,19 @@ Re-run the one-line installer anytime to update to the latest `main`. You can pa
 | `studio_status` | **Start here.** Connected studios, play mode, PlaceId, datamodels, script-sync state |
 | `studio_select` | Pick one Studio when several are open |
 | `game_overview` | One-call snapshot: services, script counts, Remotes/Bindables, CollectionService tags, Lighting & StarterPlayer |
-| `luau_run` | Run Luau (inline or a local `.luau` file), get output + result + errors |
+| `luau_run` | Run Luau (inline or a local `.luau` file) with optional JSON `args` & atomic undo `record`, get output (incl. required modules) + result + errors |
 | `console` | New Output lines per datamodel; `level`, `filter` (`/regex/`), `tail`, plugin noise filtered by default |
 | `play` | `start` / `stop` / `status` (waits for the switch) |
-| `playtest` | Start the game, optionally `wait_for_player`, run `server_code` & `client_code`, collect Server + Client errors, stop → **PASS / FAIL** |
+| `playtest` | Start the game, optionally `wait_for_player`, run `server_code` & `client_code`, poll `until_code`, collect Server + Client errors, stop → **PASS / FAIL** |
 | `tree` | Compact hierarchy, or flat search with `class` / `name` / `tag` filters and `~N` paths |
-| `inspect` | Properties, attributes, CollectionService tags, and children of an instance (works in Edit & Playtest) |
-| `set_props` | Batch-set properties/attributes/tags by `path`, `paths`, or `tag`: `Size`, `Color`, `CFrame`, `UDim2`, `Rect`, `ColorSequence`, `NumberSequence`, `Font`, `PhysicalProperties` |
-| `instance` | `create` (with nested `children` & `tags`) / `delete` / `move` / `clone` / `rename` (all undoable) |
-| `script_read` · `script_write` · `script_edit` · `script_grep` | Read with line numbers, create/replace, atomic search/replace (`~N` safe), search across all scripts |
-| `script_check` | Compile every script + static `require()` cycle/path & `GetService()` checks (+ optional `luau-analyze`/`selene`) |
+| `inspect` | Properties (via `ReflectionService`), attributes, CollectionService tags, and children (supports recursive `depth` 1–4, Edit & Playtest) |
+| `set_props` | Batch-set properties/attributes/tags by `path`, `paths`, `tag`, or `root`+`class`: `Size`, `Color`, `CFrame` (incl. `lookAt` & Model `Pivot`/`Scale`), `UDim2`, `Rect`, `ColorSequence`, `NumberSequence`, `Font`, `PhysicalProperties` |
+| `instance` | `create` (with nested `children` & `tags`) / `delete` / `move` / `clone` / `rename` (atomic & undoable, Edit & Playtest) |
+| `script_read` · `script_write` · `script_edit` · `script_grep` | Read with metadata & line numbers, create/replace & atomic edit with instant syntax checks, in-Studio fast grep with `context_lines` |
+| `script_check` | Compile every script + static `require()` cycle/path (`WaitForChild`, local aliases, string requires), non-ModuleScript, client/server boundary & `GetService()` checks (+ optional `luau-analyze`/`selene`) |
 | `selection` | Read or set what the user has selected in Studio |
 | `history` | Undo / redo |
-| `sync_pull` · `sync_push` · `sync_status` · `sync_watch` · `sync_sourcemap` | Script ↔ file sync + Rojo `sourcemap.json` & `.luaurc` |
+| `sync_pull` · `sync_push` · `sync_status` · `sync_diff` · `sync_watch` · `sync_sourcemap` | Script ↔ file sync, unified diffs, + deep-script-safe Rojo `sourcemap.json` & `.luaurc` |
 
 Paths accept `Workspace.Model.Part`, `game.Workspace…` or `Workspace/Model/Part`. Duplicate sibling names are addressed as `Name~2`.
 
@@ -164,12 +164,13 @@ Trees
 The same engine also works without an agent:
 
 ```sh
-rbx-studio-plus install [--claude] [--codex] [--cursor] [--project] [--print]
+rbx-studio-plus install [--antigravity] [--claude] [--codex] [--cursor] [--vscode] [--project] [--all] [--print]
 rbx-studio-plus doctor
 rbx-studio-plus init [--dir D] [--studio S]
 rbx-studio-plus sourcemap [--dir D] [--out sourcemap.json] [--luaurc]
 rbx-studio-plus status
-rbx-studio-plus sync pull|push|status|watch [--dir D] [--studio S] [--force] [--dry-run] [--delete-missing] [--sourcemap]
+rbx-studio-plus check [--dir D] [--studio S] [--syntax]
+rbx-studio-plus sync pull|push|status|diff|watch [--dir D] [--studio S] [--force] [--dry-run] [--delete-missing] [--sourcemap]
 rbx-studio-plus run script.luau [--context server]
 ```
 

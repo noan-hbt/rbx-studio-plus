@@ -85,10 +85,14 @@ export function isIgnored(segs: string[], patterns?: string[]): boolean {
     if (!p || p.startsWith("#")) return false;
     const body = p
       .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+      .replace(/^\*\*\//, "\u0001")
+      .replace(/\/\*\*$/, "\u0002")
       .replace(/\*\*/g, "\u0000")
       .replace(/\*/g, "[^/]*")
+      .replace(/\u0001/g, "(?:.*/)?")
+      .replace(/\u0002/g, "(?:/.*)?")
       .replace(/\u0000/g, ".*");
-    const prefix = p.includes("/") ? "^" : "(^|.*/)";
+    const prefix = p.includes("/") && !p.startsWith("**/") ? "^" : "(^|.*/)";
     return new RegExp(`${prefix}${body}(/.*)?$`, "i").test(rel);
   });
 }

@@ -1,4 +1,4 @@
-// Script sync engine: Studio <-> local folder, with 3-way conflict detection via a manifest.
+// Script sync engine: Studio <-> local folder, with 3-way conflict detection, ignore rules, and unified diffs.
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
@@ -6,6 +6,7 @@ import { Studio } from "../studio.js";
 import { fnv, splitPath } from "../luau.js";
 import { StudioScript, ScriptClass, mapScripts, fileToTarget, isScriptFile, underPrefix, isIgnored } from "./mapping.js";
 import { generateSourcemap } from "./sourcemap.js";
+import { unifiedDiff } from "./diff.js";
 
 export interface ManifestEntry { segs: string[]; cls: ScriptClass; rc?: string; hash: string }
 export interface Manifest { version: 1; place?: string; files: Record<string, ManifestEntry>; lastPull?: string; lastPush?: string }
@@ -20,7 +21,7 @@ export function decidePull(local: string | undefined, base: string | undefined, 
   return "conflict";
 }
 
-export const normalize = (s: string) => s.replace(/^﻿/, "").replace(/\r\n?/g, "\n");
+export const normalize = (s: string) => s.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
 const MANIFEST = ".rbxsync.json";
 const IGNORE_FILE = ".rbxsyncignore";
 const MAX_ITEMS = 250;            // per Luau call (serializer caps arrays at 300)
@@ -38,7 +39,7 @@ return __HS:JSONEncode(out)`;
 
 const FETCH_LUA = `
 local out = {}
-for i, segs in DATA do local s = __find(segs) out[i] = s and __src(s) or false end
+for i, segs in DATA do local s = __find(segs) out[i] = (s and s:IsA("LuaSourceContainer")) and __src(s) or false end
 return out`;
 
 const PUSH_LUA = `
@@ -67,16 +68,20 @@ for i, it in DATA do
    if rc and inst:IsA("Script") then pcall(function() inst.RunContext = Enum.RunContext[rc] end) end
    inst.Parent = x
    __setsrc(inst, it.src)
-   res[i] = { st = "created", h = __fnv(__src(inst)) }
+   local okSyn, synErr = __syntax(it.src, table.concat(it.s, "."))
+   res[i] = { st = "created", h = __fnv(__src(inst)), syn = okSyn and nil or synErr }
   elseif not inst then
    res[i] = { st = "missing" }
+  elseif not inst:IsA("LuaSourceContainer") then
+   res[i] = { st = "error", err = table.concat(it.s, ".") .. " is a " .. inst.ClassName .. ", not a script" }
   else
    local cur = __fnv(__src(inst))
    if it.base and not it.force and cur ~= it.base and cur ~= it.h then
     res[i] = { st = "conflict", h = cur }
    else
     __setsrc(inst, it.src)
-    res[i] = { st = "ok", h = __fnv(__src(inst)) }
+    local okSyn, synErr = __syntax(it.src, table.concat(it.s, "."))
+    res[i] = { st = "ok", h = __fnv(__src(inst)), syn = okSyn and nil or synErr }
    end
   end
  end
@@ -100,7 +105,7 @@ export class SyncEngine {
   log: string[] = [];
   watching?: { dir: string; stop: () => void; interval: number };
   private busy: Promise<unknown> = Promise.resolve();
-  private suppressedWatch = new Map<string, string>();
+  private suppressedWatch = new Map<string, { hash: string; until: number }>();
 
   constructor(private studio: Studio) {}
 
@@ -170,6 +175,16 @@ export class SyncEngine {
       throw new Error(`This folder is synced with '${m.place}' but the target studio is '${place}'. Use another dir, or force: true to rebind it.`);
   }
 
+  private isLocalFileIgnored(rel: string, m: Manifest, ignore: string[]): boolean {
+    if (!ignore.length) return false;
+    const segs = m.files[rel]?.segs ?? fileToTarget(rel)?.segs ?? rel.split("/");
+    return isIgnored(segs, ignore) || isIgnored(rel.split("/"), ignore);
+  }
+
+  private suppress(rel: string, hash: string) {
+    this.suppressedWatch.set(rel, { hash, until: Date.now() + 2000 });
+  }
+
   pull(o: { dir?: string; paths?: string[]; force?: boolean; studio?: string; sourcemap?: boolean } = {}): Promise<SyncReport> {
     return this.exclusive(async () => {
       const dir = this.resolveDir(o.dir);
@@ -206,7 +221,7 @@ export class SyncEngine {
           continue;
         }
         const h = fnv(src);
-        this.suppressedWatch.set(rel, h);
+        this.suppress(rel, h);
         await fsp.writeFile(file, src);
         await fsp.rm(file + ".studio", { force: true });
         m.files[rel] = { segs: s.segs, cls: s.cls, rc: s.rc, hash: h };
@@ -218,7 +233,7 @@ export class SyncEngine {
         const file = path.join(dir, rel);
         const lh = await this.localHash(file);
         if (lh === undefined || lh === m.files[rel].hash) {
-          this.suppressedWatch.set(rel, "__deleted__");
+          this.suppress(rel, "__deleted__");
           await fsp.rm(file, { force: true });
           await removeEmptyDirs(path.dirname(file), dir);
           delete m.files[rel];
@@ -255,9 +270,9 @@ export class SyncEngine {
     return out;
   }
 
-  /** Local view: which files changed since last sync, which are new, which were deleted. */
-  async localChanges(dir: string, m: Manifest) {
-    const files = await this.scanLocal(dir);
+  /** Local view: which files changed since last sync, which are new, which were deleted (respects .rbxsyncignore). */
+  async localChanges(dir: string, m: Manifest, ignore: string[] = []) {
+    const files = (await this.scanLocal(dir)).filter((rel) => !this.isLocalFileIgnored(rel, m, ignore));
     const modified: string[] = [], added: string[] = [], deleted: string[] = [];
     const set = new Set(files);
     for (const rel of files) {
@@ -265,7 +280,9 @@ export class SyncEngine {
       if (!e) { added.push(rel); continue; }
       if ((await this.localHash(path.join(dir, rel))) !== e.hash) modified.push(rel);
     }
-    for (const rel of Object.keys(m.files)) if (!set.has(rel)) deleted.push(rel);
+    for (const rel of Object.keys(m.files)) {
+      if (!set.has(rel) && !this.isLocalFileIgnored(rel, m, ignore)) deleted.push(rel);
+    }
     return { modified, added, deleted };
   }
 
@@ -273,11 +290,12 @@ export class SyncEngine {
     return this.exclusive(async () => {
       const dir = this.resolveDir(o.dir);
       const m = await this.loadManifest(dir);
+      const ignore = await this.loadIgnore(dir);
       const place = await this.placeName(o.studio);
       if (!m.place && !Object.keys(m.files).length && !(await this.scanLocal(dir)).length)
         throw new Error(`Nothing to push: ${dir} is empty. Run sync_pull first.`);
       this.checkPlace(m, place, o.force);
-      let { modified, added, deleted } = await this.localChanges(dir, m);
+      let { modified, added, deleted } = await this.localChanges(dir, m, ignore);
       // Detect container promotion/demotion (e.g. Foo.luau -> Foo/init.luau) so old manifest key isn't treated as deleted.
       const promotedFrom = new Map<string, string>();
       const deletedSet = new Set(deleted);
@@ -294,6 +312,12 @@ export class SyncEngine {
         }
       }
       deleted = deleted.filter((d) => deletedSet.has(d));
+      // Sort newly created scripts shallowest-first so container scripts (X/init.server.luau) are created BEFORE their children (X/Child.luau)!
+      added.sort((a, b) => {
+        const ta = fileToTarget(a)?.segs.length ?? 999;
+        const tb = fileToTarget(b)?.segs.length ?? 999;
+        return ta !== tb ? ta - tb : a.localeCompare(b);
+      });
       if (o.files?.length) {
         const want = new Set(o.files.map((f) => path.relative(dir, path.resolve(dir, f)).split(path.sep).join("/")));
         modified = modified.filter((f) => want.has(f)); added = added.filter((f) => want.has(f)); deleted = deleted.filter((f) => want.has(f));
@@ -318,12 +342,17 @@ export class SyncEngine {
         rep.lines.unshift(`Dry run — would push ${items.length} change(s):`, ...rels.map((r, i) => `  ${items[i].del ? "delete" : items[i].create ? "create" : "update"} ${r}`));
         return rep;
       }
-      // Batch by size.
+      // Batch by size, with atomic ChangeHistoryService recording per batch.
       let i = 0;
       while (i < items.length) {
         let j = i, bytes = 0;
         while (j < items.length && j - i < MAX_ITEMS && (j === i || bytes + (items[j].src?.length ?? 0) < MAX_BYTES)) { bytes += items[j].src?.length ?? 0; j++; }
-        const res = await this.studio.rpc<any[]>(PUSH_LUA, items.slice(i, j), { studio: o.studio, context: "edit", timeoutMs: 120_000 });
+        const res = await this.studio.rpc<any[]>(PUSH_LUA, items.slice(i, j), {
+          studio: o.studio,
+          context: "edit",
+          timeoutMs: 120_000,
+          record: "rbx-studio-plus: sync_push",
+        });
         for (let k = i; k < j; k++) {
           const r = res?.[k - i] ?? { st: "missing" }, rel = rels[k], it = items[k];
           if (r.st === "ok" || r.st === "created") {
@@ -334,11 +363,14 @@ export class SyncEngine {
             m.files[rel] = { ...(prev ?? { segs: t!.segs, cls: it.rc && t!.cls === "LocalScript" ? "Script" : t!.cls, ...(it.rc ? { rc: it.rc } : {}) }), hash: r.h };
             if (r.h !== it.h) rep.lines.push(`note: Studio altered ${rel} on write (hash differs); run sync_pull to refresh`);
             rep.changed++;
-            rep.lines.push(`${r.st === "created" ? "created" : "updated"} ${rel}`);
+            const synNote = r.syn ? ` (⚠ syntax error: ${r.syn})` : "";
+            rep.lines.push(`${r.st === "created" ? "created" : "updated"} ${rel}${synNote}`);
           } else if (r.st === "deleted") { delete m.files[rel]; rep.changed++; rep.lines.push(`deleted in Studio: ${rel}`); }
           else if (r.st === "conflict") {
             rep.conflicts.push(rel);
             rep.lines.push(`CONFLICT ${rel}: the script also changed in Studio since the last sync. Run sync_pull (writes ${rel}.studio) to merge, or push again with force: true to overwrite Studio.`);
+          } else if (r.st === "error") {
+            rep.lines.push(`ERROR ${rel}: ${r.err}`);
           } else rep.lines.push(`missing in Studio: ${rel} (renamed or deleted there?). Run sync_pull.`);
         }
         i = j;
@@ -356,12 +388,69 @@ export class SyncEngine {
     });
   }
 
+  /** Produce unified diffs between Studio scripts and local files. */
+  async diff(o: { dir?: string; files?: string[]; studio?: string; max_files?: number } = {}): Promise<string> {
+    const dir = this.resolveDir(o.dir);
+    const m = await this.loadManifest(dir);
+    if (!m.place) return `Not synced yet: ${dir}. Run sync_pull first.`;
+    const ignore = await this.loadIgnore(dir);
+    const { modified, added, deleted } = await this.localChanges(dir, m, ignore);
+    const map = mapScripts((await this.listStudio(o.studio)).filter((s) => !isIgnored(s.segs, ignore)));
+
+    const candidates = new Set<string>([...modified, ...added, ...deleted]);
+    for (const [rel, s] of map) {
+      const e = m.files[rel];
+      if (!e || e.hash !== s.hash) candidates.add(rel);
+    }
+    for (const rel of Object.keys(m.files)) if (!map.has(rel)) candidates.add(rel);
+
+    let list = [...candidates].sort();
+    if (o.files?.length) {
+      const want = new Set(o.files.map((f) => path.relative(dir, path.resolve(dir, f)).split(path.sep).join("/")));
+      list = list.filter((f) => want.has(f));
+    }
+    if (!list.length) return "Everything in sync — no differences.";
+
+    const maxFiles = o.max_files ?? 20;
+    const omitted = Math.max(0, list.length - maxFiles);
+    const slice = list.slice(0, maxFiles);
+
+    const toFetch: StudioScript[] = [];
+    const fetchIdx = new Map<string, number>();
+    for (const rel of slice) {
+      const s = map.get(rel);
+      if (s) { fetchIdx.set(rel, toFetch.length); toFetch.push(s); }
+    }
+    const studioSources = await this.fetch(toFetch, o.studio);
+
+    const blocks: string[] = [];
+    for (const rel of slice) {
+      const idx = fetchIdx.get(rel);
+      const studioSrc = idx !== undefined && studioSources[idx] !== false ? normalize(studioSources[idx] as string) : "";
+      let localSrc = "";
+      let hasLocal = false;
+      try { localSrc = normalize(await fsp.readFile(path.join(dir, rel), "utf8")); hasLocal = true; } catch { /* missing */ }
+      const hasStudio = idx !== undefined && studioSources[idx] !== false;
+      const d = unifiedDiff(
+        hasStudio ? `studio/${rel}` : "/dev/null",
+        hasLocal ? `local/${rel}` : "/dev/null",
+        studioSrc,
+        localSrc,
+      );
+      if (d) blocks.push(d);
+    }
+
+    if (!blocks.length) return "No textual differences.";
+    if (omitted) blocks.push(`\n… ${omitted} more changed file(s) omitted (pass files or raise max_files).`);
+    return blocks.join("\n\n");
+  }
+
   async status(o: { dir?: string; studio?: string } = {}): Promise<string> {
     const dir = this.resolveDir(o.dir);
     const m = await this.loadManifest(dir);
     if (!m.place) return `Not synced yet: ${dir}. Run sync_pull to export the place's scripts there.`;
-    const { modified, added, deleted } = await this.localChanges(dir, m);
     const ignore = await this.loadIgnore(dir);
+    const { modified, added, deleted } = await this.localChanges(dir, m, ignore);
     const map = mapScripts((await this.listStudio(o.studio)).filter((s) => !isIgnored(s.segs, ignore)));
     const studioMod: string[] = [], studioNew: string[] = [], studioGone: string[] = [];
     for (const [rel, s] of map) { const e = m.files[rel]; if (!e) studioNew.push(rel); else if (e.hash !== s.hash) studioMod.push(rel); }
@@ -395,7 +484,7 @@ export class SyncEngine {
     return out;
   }
 
-  async sourcemap(o: { dir?: string; out?: string; studio?: string; max_depth?: number; luaurc?: boolean } = {}) {
+  async sourcemap(o: { dir?: string; out?: string; studio?: string; max_depth?: number; luaurc?: boolean; include_geometry?: boolean } = {}) {
     const dir = this.resolveDir(o.dir);
     return generateSourcemap(this.studio, {
       dir,
@@ -403,6 +492,7 @@ export class SyncEngine {
       studio: o.studio,
       maxDepth: o.max_depth,
       writeLuaurc: o.luaurc,
+      includeGeometry: o.include_geometry,
     });
   }
 
@@ -426,22 +516,26 @@ export class SyncEngine {
       this.push({ dir, files, studio: o.studio, sourcemap: o.sourcemap }).then((r) => { if (r.changed || r.conflicts.length) this.note(r.lines.join(" | ")); }).catch((e) => this.note(`push failed: ${e.message}`));
     };
     const w = fs.watch(dir, { recursive: true }, (_ev, name) => {
-      if (!name) return;
+      if (!name || stopped) return;
       const rel = name.toString().split(path.sep).join("/");
       if (!isScriptFile(rel) || rel.split("/").some((p) => p.startsWith("."))) return;
       const sup = this.suppressedWatch.get(rel);
       if (sup !== undefined) {
-        this.suppressedWatch.delete(rel);
-        try {
-          const cur = fnv(normalize(fs.readFileSync(path.join(dir, rel), "utf8")));
-          if (cur === sup) return;
-        } catch {
-          if (sup === "__deleted__") return;
+        if (Date.now() > sup.until) {
+          this.suppressedWatch.delete(rel);
+        } else {
+          try {
+            const cur = fnv(normalize(fs.readFileSync(path.join(dir, rel), "utf8")));
+            if (cur === sup.hash) return;
+          } catch {
+            if (sup.hash === "__deleted__") return;
+          }
         }
       }
       pending.add(rel);
       clearTimeout(timer); timer = setTimeout(fire, 300);
     });
+    w.on("error", (err) => this.note(`watcher error: ${err.message}`));
     let polling = false, lastErr = "";
     const poll = setInterval(async () => {
       if (polling || stopped) return;
@@ -459,6 +553,7 @@ export class SyncEngine {
         if (e.message !== lastErr) { lastErr = e.message; this.note(`poll paused: ${e.message}`); }
       } finally { polling = false; }
     }, interval);
+    poll.unref?.();
     this.watching = { dir, interval, stop: () => { stopped = true; w.close(); clearInterval(poll); clearTimeout(timer); } };
     this.note(`watch on (${dir}, every ${interval / 1000}s)`);
     return `Watch ON: edits under ${dir} are pushed to Studio automatically, and Studio edits are pulled every ${interval / 1000}s. Conflicts are reported in sync_status / studio_status.${first ? "\n" + first.lines.join("\n") : ""}`;

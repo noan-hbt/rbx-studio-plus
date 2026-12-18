@@ -71,7 +71,7 @@ try {
 
   Write-Host ""
   & node dist/src/index.js doctor
-  Write-Host "`n✔ rbx-studio-plus installed! Restart Claude Code / Codex, then open Roblox Studio with 'Enable Studio as MCP server' turned on." -ForegroundColor Green
+  Write-Host "`n✔ rbx-studio-plus installed! Restart Antigravity / Claude Code / Codex, then open Roblox Studio with 'Enable Studio as MCP server' turned on." -ForegroundColor Green
 } finally {
   Pop-Location
 }
