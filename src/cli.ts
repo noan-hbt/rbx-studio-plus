@@ -185,7 +185,8 @@ async function doctor(): Promise<number> {
 export function upsertMcpJson(file: string, name: string, command: string, args: string[], rootKey: "mcpServers" | "servers" = "mcpServers") {
   let doc: any = {};
   if (fs.existsSync(file)) {
-    doc = JSON.parse(fs.readFileSync(file, "utf8"));
+    const raw = fs.readFileSync(file, "utf8").trim();
+    if (raw) doc = JSON.parse(raw);
   }
   doc[rootKey] ??= {};
   doc[rootKey][name] = rootKey === "servers" ? { type: "stdio", command, args } : { command, args };

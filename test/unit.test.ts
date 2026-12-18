@@ -173,6 +173,13 @@ test("upsertMcpJson writes mcpServers and VS Code servers cleanly", () => {
     upsertMcpJson(f2, "roblox-plus", "node", ["/x/index.js"], "servers");
     const d2 = JSON.parse(fs.readFileSync(f2, "utf8"));
     assert.deepEqual(d2.servers["roblox-plus"], { type: "stdio", command: "node", args: ["/x/index.js"] });
+
+    // Empty existing JSON file should not throw
+    const f3 = path.join(tmp, "empty.json");
+    fs.writeFileSync(f3, "   \n");
+    upsertMcpJson(f3, "roblox-plus", "node", ["/x/index.js"]);
+    const d3 = JSON.parse(fs.readFileSync(f3, "utf8"));
+    assert.deepEqual(d3.mcpServers["roblox-plus"], { command: "node", args: ["/x/index.js"] });
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
